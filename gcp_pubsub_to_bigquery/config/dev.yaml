@@ -1,0 +1,20 @@
+# DEV environment - update resource names to match your GCP project.
+project_id: project-5967f285-2cf3-4932-895
+location: US
+topic_id: customer-events
+subscription_id: customer-events-bq-worker
+dead_letter_topic_id: customer-events-dlq
+bucket: project-5967f285-2cf3-4932-895-sales-demo
+landing_prefix: pubsub/customer-events
+dataset: streaming_demo
+staging_dataset: streaming_staging
+target_table: customer_events
+staging_table_prefix: stg_customer_events
+batch_size: 100
+pull_timeout_seconds: 20
+processing_ack_deadline_seconds: 600
+error_backoff_seconds: 10
+validation:
+  required_fields: [event_id, event_timestamp, event_type, customer_id]
+logging:
+  level: INFO

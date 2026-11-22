@@ -1,0 +1,262 @@
+#!/usr/bin/env python3 ““” Config-driven Pub/Sub -> GCS batch landing ->
+BigQuery staging -> idempotent MERGE.
+
+This is a pull-worker reference implementation. It ACKs valid messages
+only after the BigQuery MERGE succeeds. Invalid messages are sent to a
+dead-letter topic before their original Pub/Sub messages are ACKed.
+
+Run: python3 pubsub_to_bigquery.txt –env dev –max-batches 1 Omit
+–max-batches to keep polling. ““” from future import annotations
+
+import argparse import json import logging import os import re import
+sys import time import uuid from datetime import datetime, timezone from
+decimal import Decimal, InvalidOperation from pathlib import Path
+
+import yaml from google.api_core.exceptions import GoogleAPICallError
+from google.cloud import bigquery, pubsub_v1, storage
+
+LOG = logging.getLogger(“pubsub_to_bigquery”)
+
+def expand_env(value): if isinstance(value, dict): return {k:
+expand_env(v) for k, v in value.items()} if isinstance(value, list):
+return [expand_env(v) for v in value] if isinstance(value, str): return
+os.path.expandvars(value) return value
+
+def load_config(env: str) -> dict: path = Path(“config”) / f”{env}.yaml”
+if not path.is_file(): raise FileNotFoundError(f”Configuration not
+found: {path}“) with path.open(encoding=”utf-8”) as f: cfg =
+expand_env(yaml.safe_load(f)) required = [ “project_id”, “location”,
+“subscription_id”, “dead_letter_topic_id”, “bucket”, “dataset”,
+“staging_dataset”, “target_table”, ] missing = [k for k in required if
+not cfg.get(k)] if missing: raise ValueError(f”Missing config values:
+{‘,’.join(missing)}“) if not 1 <= int(cfg[”batch_size”]) <= 1000: raise
+ValueError(”batch_size must be between 1 and 1000”) return cfg
+
+def setup_logging(level: str): logging.basicConfig(
+level=getattr(logging, level.upper(), logging.INFO), format=“%(asctime)s
+%(levelname)s %(name)s %(message)s”, )
+
+def normalize_message(raw: bytes, cfg: dict) -> dict: try: event =
+json.loads(raw.decode(“utf-8”)) except (UnicodeDecodeError,
+json.JSONDecodeError) as exc: raise ValueError(f”Invalid JSON: {exc}“)
+from exc
+
+    required = cfg["validation"]["required_fields"]
+    missing = [field for field in required if event.get(field) in (None, "")]
+    if missing:
+        raise ValueError(f"Missing required fields: {missing}")
+
+    event_id = str(event["event_id"]).strip()
+    if not event_id:
+        raise ValueError("event_id cannot be blank")
+
+    try:
+        ts = datetime.fromisoformat(str(event["event_timestamp"]).replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError("event_timestamp must be ISO-8601") from exc
+    if ts.tzinfo is None:
+        raise ValueError("event_timestamp must include a timezone")
+
+    try:
+        amount = Decimal(str(event.get("amount", "0")))
+    except InvalidOperation as exc:
+        raise ValueError("amount must be numeric") from exc
+    if not amount.is_finite():
+        raise ValueError("amount must be finite")
+
+    region = str(event.get("region", "")).strip().upper() or None
+    event_type = str(event["event_type"]).strip().upper()
+    customer_id = str(event["customer_id"]).strip()
+    if not customer_id or not event_type:
+        raise ValueError("customer_id and event_type cannot be blank")
+
+    utc_ts = ts.astimezone(timezone.utc)
+    return {
+        "event_id": event_id,
+        "event_timestamp": utc_ts.isoformat(),
+        "event_date": utc_ts.date().isoformat(),
+        "event_type": event_type,
+        "customer_id": customer_id,
+        "amount": str(amount),
+        "region": region,
+        "source_published_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+def ensure_target_table(bq: bigquery.Client, cfg: dict): table_id =
+f”{cfg[‘project_id’]}.{cfg[‘dataset’]}.{cfg[‘target_table’]}” schema = [
+bigquery.SchemaField(“event_id”, “STRING”, mode=“REQUIRED”),
+bigquery.SchemaField(“event_timestamp”, “TIMESTAMP”, mode=“REQUIRED”),
+bigquery.SchemaField(“event_date”, “DATE”, mode=“REQUIRED”),
+bigquery.SchemaField(“event_type”, “STRING”, mode=“REQUIRED”),
+bigquery.SchemaField(“customer_id”, “STRING”, mode=“REQUIRED”),
+bigquery.SchemaField(“amount”, “NUMERIC”),
+bigquery.SchemaField(“region”, “STRING”),
+bigquery.SchemaField(“source_published_at”, “TIMESTAMP”),
+bigquery.SchemaField(“ingested_at”, “TIMESTAMP”), ] table =
+bigquery.Table(table_id, schema=schema) table.time_partitioning =
+bigquery.TimePartitioning( type_=bigquery.TimePartitioningType.DAY,
+field=“event_date” ) table.clustering_fields = [“event_type”,
+“customer_id”] bq.create_table(table, exists_ok=True) LOG.info(“Target
+table ready: %s”, table_id)
+
+def publish_invalid_to_dlq(publisher, cfg, received, error: str):
+topic_path = publisher.topic_path(cfg[“project_id”],
+cfg[“dead_letter_topic_id”]) envelope = { “original_payload”:
+received.message.data.decode(“utf-8”, errors=“replace”),
+“source_message_id”: received.message.message_id, “error”: error,
+“failed_at”: datetime.now(timezone.utc).isoformat(), “attributes”:
+dict(received.message.attributes), } future = publisher.publish(
+topic_path, json.dumps(envelope, ensure_ascii=False).encode(“utf-8”),
+source_message_id=received.message.message_id,
+error_type=“validation_error”, ) future.result(timeout=30)
+
+def upload_batch(storage_client, cfg, rows, batch_id: str) -> str:
+import tempfile
+
+    date_folder = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    object_name = (
+        f"{cfg['landing_prefix']}/event_date={date_folder}/"
+        f"batch_id={batch_id}/events.ndjson"
+    )
+    payload = "\n".join(json.dumps(row, separators=(",", ":")) for row in rows) + "\n"
+    bucket = storage_client.bucket(cfg["bucket"])
+    blob = bucket.blob(object_name)
+    blob.upload_from_string(payload, content_type="application/x-ndjson")
+    uri = f"gs://{cfg['bucket']}/{object_name}"
+    LOG.info("Batch landed: %s records=%d", uri, len(rows))
+    return uri
+
+def load_batch_to_staging(bq, cfg, gcs_uri: str, batch_id: str) -> str:
+table_suffix = re.sub(r”[^a-zA-Z0-9_]“,”“, batch_id)[:60] staging_table
+= f”{cfg[‘staging_table_prefix’]}{table_suffix}” table_id =
+f”{cfg[‘project_id’]}.{cfg[‘staging_dataset’]}.{staging_table}” schema =
+[ bigquery.SchemaField(“event_id”, “STRING”, mode=“REQUIRED”),
+bigquery.SchemaField(“event_timestamp”, “TIMESTAMP”, mode=“REQUIRED”),
+bigquery.SchemaField(“event_date”, “DATE”, mode=“REQUIRED”),
+bigquery.SchemaField(“event_type”, “STRING”, mode=“REQUIRED”),
+bigquery.SchemaField(“customer_id”, “STRING”, mode=“REQUIRED”),
+bigquery.SchemaField(“amount”, “NUMERIC”),
+bigquery.SchemaField(“region”, “STRING”),
+bigquery.SchemaField(“source_published_at”, “TIMESTAMP”), ] job_config =
+bigquery.LoadJobConfig(
+source_format=bigquery.SourceFormat.NEWLINE_DELIMITED_JSON,
+schema=schema,
+write_disposition=bigquery.WriteDisposition.WRITE_TRUNCATE,
+max_bad_records=0, ) job_id = f”pubsub_load_{table_suffix}” job =
+bq.load_table_from_uri( gcs_uri, table_id, job_config=job_config,
+location=cfg[“location”], job_id=job_id, ) job.result()
+LOG.info(“Staging load complete job_id=%s table=%s rows=%s”, job.job_id,
+table_id, bq.get_table(table_id).num_rows) return table_id
+
+def merge_to_target(bq, cfg, staging_table_id: str): target =
+f”{cfg['project_id']}.{cfg['dataset']}.{cfg['target_table']}” source =
+f”{staging_table_id}” sql = f”“” MERGE {target} T USING ( SELECT *
+EXCEPT(row_num) FROM ( SELECT S.*, ROW_NUMBER() OVER ( PARTITION BY
+event_id ORDER BY source_published_at DESC ) AS row_num FROM {source} S
+) WHERE row_num = 1 ) S ON T.event_id = S.event_id WHEN NOT MATCHED THEN
+INSERT (event_id, event_timestamp, event_date, event_type, customer_id,
+amount, region, source_published_at, ingested_at) VALUES (S.event_id,
+S.event_timestamp, S.event_date, S.event_type, S.customer_id, S.amount,
+S.region, S.source_published_at, CURRENT_TIMESTAMP()) ““” job =
+bq.query(sql, location=cfg[“location”]) job.result() LOG.info(“MERGE
+complete job_id=%s affected_rows=%s”, job.job_id,
+job.num_dml_affected_rows)
+
+def process_batch(received_messages, cfg, bq, storage_client,
+publisher): valid_rows, valid_ack_ids, invalid_ack_ids = [], [], [] for
+received in received_messages: try:
+valid_rows.append(normalize_message(received.message.data, cfg))
+valid_ack_ids.append(received.ack_id) except ValueError as exc:
+LOG.warning(“Message rejected message_id=%s reason=%s”,
+received.message.message_id, exc) # Do not ACK invalid input unless the
+DLQ publish succeeds. publish_invalid_to_dlq(publisher, cfg, received,
+str(exc)) invalid_ack_ids.append(received.ack_id)
+
+    if valid_rows:
+        batch_id = uuid.uuid4().hex
+        gcs_uri = upload_batch(storage_client, cfg, valid_rows, batch_id)
+        staging_table_id = load_batch_to_staging(bq, cfg, gcs_uri, batch_id)
+        merge_to_target(bq, cfg, staging_table_id)
+
+    # ACK only after successful durable write (or successful DLQ publish).
+    all_ack_ids = valid_ack_ids + invalid_ack_ids
+    if all_ack_ids:
+        subscriber = pubsub_v1.SubscriberClient()
+        subscription_path = subscriber.subscription_path(
+            cfg["project_id"], cfg["subscription_id"]
+        )
+        subscriber.acknowledge(
+            request={"subscription": subscription_path, "ack_ids": all_ack_ids}
+        )
+        subscriber.close()
+        LOG.info("Acknowledged %d messages", len(all_ack_ids))
+
+def main(): parser = argparse.ArgumentParser(description=“Pub/Sub pull
+worker to BigQuery”) parser.add_argument(“–env”, required=True,
+choices=[“dev”, “qa”, “prod”]) parser.add_argument(“–max-batches”,
+type=int, default=0, help=“0 means run continuously; use 1 for a
+one-batch smoke test”) args = parser.parse_args()
+
+    cfg = load_config(args.env)
+    setup_logging(cfg.get("logging", {}).get("level", "INFO"))
+
+    subscriber = pubsub_v1.SubscriberClient()
+    publisher = pubsub_v1.PublisherClient()
+    bq = bigquery.Client(project=cfg["project_id"])
+    storage_client = storage.Client(project=cfg["project_id"])
+    subscription_path = subscriber.subscription_path(
+        cfg["project_id"], cfg["subscription_id"]
+    )
+
+    ensure_target_table(bq, cfg)
+    LOG.info("Worker starting env=%s subscription=%s", args.env, subscription_path)
+
+    batch_count = 0
+    try:
+        while True:
+            response = subscriber.pull(
+                request={
+                    "subscription": subscription_path,
+                    "max_messages": int(cfg["batch_size"]),
+                },
+                timeout=float(cfg["pull_timeout_seconds"]),
+            )
+            if not response.received_messages:
+                LOG.info("No messages received; polling again")
+                if args.max_batches and batch_count >= args.max_batches:
+                    break
+                continue
+
+            # Extend the ack deadline while the bounded batch is being processed.
+            ack_ids = [m.ack_id for m in response.received_messages]
+            subscriber.modify_ack_deadline(
+                request={
+                    "subscription": subscription_path,
+                    "ack_ids": ack_ids,
+                    "ack_deadline_seconds": int(cfg["processing_ack_deadline_seconds"]),
+                }
+            )
+            try:
+                process_batch(
+                    response.received_messages, cfg, bq, storage_client, publisher
+                )
+            except Exception:
+                LOG.exception(
+                    "Batch processing failed. Messages are intentionally not ACKed "
+                    "and will be redelivered after the ack deadline."
+                )
+                # Leave valid messages unacked. Invalid messages whose DLQ publish
+                # already succeeded may be redelivered; DLQ consumers should dedupe
+                # by source_message_id if they need exactly-once side effects.
+                time.sleep(int(cfg["error_backoff_seconds"]))
+            batch_count += 1
+            if args.max_batches and batch_count >= args.max_batches:
+                break
+    except KeyboardInterrupt:
+        LOG.info("Shutdown requested")
+    finally:
+        subscriber.close()
+        publisher.transport.close()
+        LOG.info("Worker stopped")
+
+if name == “main”: sys.exit(main())

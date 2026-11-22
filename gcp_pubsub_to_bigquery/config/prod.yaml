@@ -1,0 +1,20 @@
+# Replace placeholders with PROD project resources. Use a dedicated runtime service account.
+project_id: REPLACE_WITH_PROD_PROJECT_ID
+location: US
+topic_id: customer-events
+subscription_id: customer-events-bq-worker
+dead_letter_topic_id: customer-events-dlq
+bucket: REPLACE_WITH_GLOBALLY_UNIQUE_PROD_BUCKET
+landing_prefix: pubsub/customer-events
+dataset: streaming_prod
+staging_dataset: streaming_staging_prod
+target_table: customer_events
+staging_table_prefix: stg_customer_events
+batch_size: 500
+pull_timeout_seconds: 20
+processing_ack_deadline_seconds: 600
+error_backoff_seconds: 15
+validation:
+  required_fields: [event_id, event_timestamp, event_type, customer_id]
+logging:
+  level: INFO

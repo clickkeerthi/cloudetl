@@ -1,0 +1,14 @@
+– Create datasets first (location must match bucket location). – bq
+–location=US mk –dataset streaming_demo – bq –location=US mk –dataset
+streaming_staging
+
+– The Python worker creates the partitioned target table automatically.
+– This query verifies ingestion: SELECT event_date, event_type, COUNT(*)
+AS event_count, SUM(amount) AS total_amount FROM
+YOUR_PROJECT_ID.streaming_demo.customer_events GROUP BY event_date,
+event_type ORDER BY event_date DESC, event_type;
+
+– Inspect latest events: SELECT event_id, event_timestamp, event_type,
+customer_id, amount, region FROM
+YOUR_PROJECT_ID.streaming_demo.customer_events ORDER BY event_timestamp
+DESC LIMIT 100;
