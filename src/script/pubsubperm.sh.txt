@@ -1,0 +1,51 @@
+#!/bin/bash
+
+echo "=================================="
+echo "Starting Pub/Sub to BigQuery Setup"
+echo "=================================="
+
+# Step 1: Get Project ID
+PROJECT_ID=$(gcloud config get-value project)
+
+echo "Project ID: $PROJECT_ID"
+
+# Step 2: Get Project Number
+PROJECT_NUM=$(gcloud projects describe $PROJECT_ID \
+    --format="value(projectNumber)")
+
+echo "Project Number: $PROJECT_NUM"
+
+# Step 3: Define Pub/Sub service account
+SERVICE_ACCOUNT="service-$PROJECT_NUM@gcp-sa-pubsub.iam.gserviceaccount.com"
+
+echo "Pub/Sub Service Account: $SERVICE_ACCOUNT"
+
+# Step 4: Assign IAM permissions
+for ROLE in roles/bigquery.dataEditor roles/bigquery.metadataViewer; do
+
+    echo "----------------------------------"
+    echo "Assigning IAM Role: $ROLE"
+
+    gcloud projects add-iam-policy-binding $PROJECT_ID \
+        --member="serviceAccount:$SERVICE_ACCOUNT" \
+        --role=$ROLE
+
+    echo "Successfully assigned: $ROLE"
+
+done
+
+# Step 5: Create BigQuery subscription
+echo "----------------------------------"
+echo "Creating Pub/Sub BigQuery Subscription..."
+
+gcloud pubsub subscriptions create sales-bq-sub \
+    --topic=sales-topic \
+    --bigquery-table=$PROJECT_ID:sales_demo.sales_stream \
+    --use-table-schema
+
+echo "----------------------------------"
+echo "Pub/Sub to BigQuery Subscription Created!"
+echo "Subscription Name: sales-bq-sub"
+echo "Destination Table: sales_demo.sales_stream"
+echo "Setup Completed Successfully!"
+echo "=================================="
