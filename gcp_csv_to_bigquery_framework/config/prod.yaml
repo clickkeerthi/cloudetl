@@ -1,0 +1,16 @@
+# Replace project/bucket with PROD resources. Prefer a dedicated production project.
+project_id: REPLACE_WITH_PROD_PROJECT_ID
+location: US
+bucket: REPLACE_WITH_GLOBALLY_UNIQUE_PROD_BUCKET
+dataset: customer_prod
+staging_dataset: customer_staging_prod
+target_table: customers
+staging_table_prefix: stg_customers
+input:
+  landing_prefix: landing/customers
+  columns: [customer_id, first_name, last_name, email, region, signup_date, source_updated_at]
+  required_columns: [customer_id, first_name, last_name, region, signup_date, source_updated_at]
+transform:
+  date_formats: ["%Y-%m-%d", "%m/%d/%Y"]
+logging:
+  level: INFO

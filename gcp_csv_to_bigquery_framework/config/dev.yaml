@@ -1,0 +1,16 @@
+# DEV: uses your existing GCP project. Bucket must already exist.
+project_id: project-5967f285-2cf3-4932-895
+location: US
+bucket: project-5967f285-2cf3-4932-895-sales-demo
+dataset: customer_demo
+staging_dataset: customer_staging
+target_table: customers
+staging_table_prefix: stg_customers
+input:
+  landing_prefix: landing/customers
+  columns: [customer_id, first_name, last_name, email, region, signup_date, source_updated_at]
+  required_columns: [customer_id, first_name, last_name, region, signup_date, source_updated_at]
+transform:
+  date_formats: ["%Y-%m-%d", "%m/%d/%Y"]
+logging:
+  level: INFO

@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+"""
+Config-driven CSV -> GCS landing -> BigQuery staging -> curated MERGE.
+Run: python3 load_csv_to_bq.txt --env dev --input sample_data/customers.csv
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import hashlib
+import json
+import logging
+import os
+import re
+import sys
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+import yaml
+from google.cloud import bigquery, storage
+from google.api_core.exceptions import GoogleAPICallError
+
+LOG = logging.getLogger("csv_to_bigquery")
+
+
+def setup_logging(level: str) -> None:
+    logging.basicConfig(
+        level=getattr(logging, level.upper(), logging.INFO),
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    )
+
+
+def expand_env(value):
+    if isinstance(value, dict):
+        return {k: expand_env(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [expand_env(v) for v in value]
+    if isinstance(value, str):
+        return os.path.expandvars(value)
+    return value
+
+
+def load_config(env: str) -> dict:
+    path = Path("config") / f"{env}.yaml"
+    if not path.exists():
+        raise FileNotFoundError(f"Configuration not found: {path}")
+    with path.open(encoding="utf-8") as f:
+        cfg = expand_env(yaml.safe_load(f))
+    required = ["project_id", "location", "bucket", "dataset", "staging_dataset", "target_table"]
+    missing = [k for k in required if not cfg.get(k)]
+    if missing:
+        raise ValueError(f"Missing config values: {', '.join(missing)}")
+    if not re.fullmatch(r"[a-z][a-z0-9_]*", cfg["dataset"]):
+        raise ValueError("Invalid BigQuery dataset name in config")
+    return cfg
+
+
+def validate_csv(path: Path, cfg: dict) -> int:
+    expected = cfg["input"]["columns"]
+    required = cfg["input"]["required_columns"]
+    count = 0
+    with path.open("r", newline="", encoding="utf-8-sig") as f:
+        reader = csv.DictReader(f)
+        if reader.fieldnames is None:
+            raise ValueError("CSV is empty or has no header")
+        missing = sorted(set(expected) - set(reader.fieldnames))
+        extra = sorted(set(reader.fieldnames) - set(expected))
+        if missing or extra:
+            raise ValueError(f"CSV header mismatch. Missing={missing}; unexpected={extra}")
+        for line_no, row in enumerate(reader, start=2):
+            if not any((v or "").strip() for v in row.values()):
+                continue
+            empty = [c for c in required if not (row.get(c) or "").strip()]
+            if empty:
+                raise ValueError(f"Required value missing at CSV line {line_no}: {empty}")
+            count += 1
+    if count == 0:
+        raise ValueError("CSV contains no data rows")
+    LOG.info("Input validation passed: %s data rows", count)
+    return count
+
+
+def safe_identifier(value: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_]", "_", value)
+    if not cleaned or not cleaned[0].isalpha():
+        cleaned = f"r_{cleaned}"
+    return cleaned[:100]
+
+
+def upload_to_gcs(storage_client, cfg: dict, local_file: Path, run_id: str) -> str:
+    date_path = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    object_name = f"{cfg['input']['landing_prefix']}/load_date={date_path}/run_id={run_id}/{local_file.name}"
+    bucket = storage_client.bucket(cfg["bucket"])
+    blob = bucket.blob(object_name)
+    blob.upload_from_filename(str(local_file), content_type="text/csv")
+    uri = f"gs://{cfg['bucket']}/{object_name}"
+    LOG.info("Uploaded source file to %s", uri)
+    return uri
+
+
+def build_schema(cfg: dict):
+    return [
+        bigquery.SchemaField("customer_id", "STRING", mode="REQUIRED"),
+        bigquery.SchemaField("first_name", "STRING"),
+        bigquery.SchemaField("last_name", "STRING"),
+        bigquery.SchemaField("email", "STRING"),
+        bigquery.SchemaField("region", "STRING"),
+        bigquery.SchemaField("signup_date", "STRING"),
+        bigquery.SchemaField("source_updated_at", "TIMESTAMP"),
+    ]
+
+
+def load_staging(bq, cfg: dict, gcs_uri: str, staging_table: str) -> int:
+    table_id = f"{cfg['project_id']}.{cfg['staging_dataset']}.{staging_table}"
+    job_config = bigquery.LoadJobConfig(
+        source_format=bigquery.SourceFormat.CSV,
+        schema=build_schema(cfg),
+        skip_leading_rows=1,
+        source_column_match=bigquery.SourceColumnMatch.NAME,
+        write_disposition=bigquery.WriteDisposition.WRITE_TRUNCATE,
+        max_bad_records=0,
+        allow_quoted_newlines=True,
+    )
+    job = bq.load_table_from_uri(
+        gcs_uri, table_id, location=cfg["location"], job_config=job_config
+    )
+    job.result()
+    rows = bq.get_table(table_id).num_rows
+    LOG.info("BigQuery load job %s completed; staged rows=%s", job.job_id, rows)
+    return rows
+
+
+def date_parse_sql(column: str, formats: list[str]) -> str:
+    cases = " ".join(
+        f"WHEN SAFE.PARSE_DATE('{fmt}', NULLIF(TRIM({column}), '')) IS NOT NULL "
+        f"THEN SAFE.PARSE_DATE('{fmt}', NULLIF(TRIM({column}), ''))"
+        for fmt in formats
+    )
+    return f"CASE {cases} ELSE NULL END"
+
+
+def transform_and_merge(bq, cfg: dict, staging_table: str, run_id: str) -> None:
+    stage = f"`{cfg['project_id']}.{cfg['staging_dataset']}.{staging_table}`"
+    target = f"`{cfg['project_id']}.{cfg['dataset']}.{cfg['target_table']}`"
+    parsed_date = date_parse_sql("signup_date", cfg["transform"]["date_formats"])
+    # Reject bad dates and missing business keys before touching the curated table.
+    validation_sql = f"""
+    SELECT COUNTIF(customer_id IS NULL OR TRIM(customer_id) = '') AS bad_keys,
+           COUNTIF({parsed_date} IS NULL) AS bad_dates
+    FROM {stage}
+    """
+    validation = next(iter(bq.query(validation_sql, location=cfg["location"]).result()))
+    if validation.bad_keys or validation.bad_dates:
+        raise ValueError(
+            f"Staging quality check failed: bad_keys={validation.bad_keys}, "
+            f"bad_dates={validation.bad_dates}. Curated table was not changed."
+        )
+
+    create_sql = f"""
+    CREATE TABLE IF NOT EXISTS {target} (
+      customer_id STRING NOT NULL,
+      full_name STRING,
+      email STRING,
+      region STRING,
+      signup_date DATE,
+      source_updated_at TIMESTAMP,
+      record_hash STRING,
+      ingested_at TIMESTAMP
+    )
+    CLUSTER BY region
+    """
+    bq.query(create_sql, location=cfg["location"]).result()
+
+    merge_sql = f"""
+    MERGE {target} T
+    USING (
+      SELECT
+        TRIM(customer_id) AS customer_id,
+        NULLIF(TRIM(CONCAT(COALESCE(first_name, ''), ' ', COALESCE(last_name, ''))), '') AS full_name,
+        LOWER(NULLIF(TRIM(email), '')) AS email,
+        UPPER(NULLIF(TRIM(region), '')) AS region,
+        {parsed_date} AS signup_date,
+        source_updated_at,
+        TO_HEX(SHA256(TO_JSON_STRING(STRUCT(
+          TRIM(customer_id) AS customer_id,
+          NULLIF(TRIM(CONCAT(COALESCE(first_name, ''), ' ', COALESCE(last_name, ''))), '') AS full_name,
+          LOWER(NULLIF(TRIM(email), '')) AS email,
+          UPPER(NULLIF(TRIM(region), '')) AS region,
+          {parsed_date} AS signup_date
+        )))) AS record_hash
+      FROM {stage}
+      QUALIFY ROW_NUMBER() OVER (
+        PARTITION BY TRIM(customer_id)
+        ORDER BY source_updated_at DESC
+      ) = 1
+    ) S
+    ON T.customer_id = S.customer_id
+    WHEN MATCHED AND T.record_hash IS DISTINCT FROM S.record_hash THEN
+      UPDATE SET
+        full_name = S.full_name,
+        email = S.email,
+        region = S.region,
+        signup_date = S.signup_date,
+        source_updated_at = S.source_updated_at,
+        record_hash = S.record_hash,
+        ingested_at = CURRENT_TIMESTAMP()
+    WHEN NOT MATCHED THEN
+      INSERT (customer_id, full_name, email, region, signup_date,
+              source_updated_at, record_hash, ingested_at)
+      VALUES (S.customer_id, S.full_name, S.email, S.region, S.signup_date,
+              S.source_updated_at, S.record_hash, CURRENT_TIMESTAMP())
+    """
+    job = bq.query(merge_sql, location=cfg["location"])
+    job.result()
+    LOG.info("Curated MERGE completed; BigQuery job_id=%s", job.job_id)
+    LOG.info("MERGE affected rows: %s", job.num_dml_affected_rows)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Load CSV to BigQuery using environment YAML.")
+    parser.add_argument("--env", required=True, choices=["dev", "qa", "prod"])
+    parser.add_argument("--input", required=True, help="Path to source CSV")
+    parser.add_argument("--run-id", default=None, help="Optional stable run ID for traceability")
+    args = parser.parse_args()
+
+    cfg = load_config(args.env)
+    setup_logging(cfg.get("logging", {}).get("level", "INFO"))
+    local_file = Path(args.input).resolve()
+    if not local_file.is_file():
+        raise FileNotFoundError(f"Input file does not exist: {local_file}")
+
+    validate_csv(local_file, cfg)
+    run_id = safe_identifier(args.run_id or datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S") + "_" + uuid.uuid4().hex[:8])
+    staging_table = safe_identifier(f"{cfg['staging_table_prefix']}_{run_id}")
+
+    LOG.info("Starting pipeline env=%s project=%s run_id=%s", args.env, cfg["project_id"], run_id)
+    storage_client = storage.Client(project=cfg["project_id"])
+    bq = bigquery.Client(project=cfg["project_id"])
+
+    try:
+        gcs_uri = upload_to_gcs(storage_client, cfg, local_file, run_id)
+        staged_rows = load_staging(bq, cfg, gcs_uri, staging_table)
+        if staged_rows == 0:
+            raise ValueError("BigQuery staging table is empty")
+        transform_and_merge(bq, cfg, staging_table, run_id)
+        LOG.info("SUCCESS env=%s run_id=%s source=%s staged_rows=%s target=%s.%s",
+                 args.env, run_id, gcs_uri, staged_rows, cfg["dataset"], cfg["target_table"])
+        return 0
+    except (GoogleAPICallError, ValueError, OSError):
+        LOG.exception("Pipeline failed env=%s run_id=%s", args.env, run_id)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,21 @@
+-- Example only: replace group addresses with real Google Groups.
+-- Run in BigQuery after the curated table exists.
+-- This grants members of each group access only to their region.
+CREATE ROW ACCESS POLICY east_region_read
+ON `YOUR_PROJECT_ID.customer_demo.customers`
+GRANT TO ("group:sales-east@example.com")
+FILTER USING (region = "EAST");
+
+CREATE ROW ACCESS POLICY south_region_read
+ON `YOUR_PROJECT_ID.customer_demo.customers`
+GRANT TO ("group:sales-south@example.com")
+FILTER USING (region = "SOUTH");
+
+-- A central data-governance group can be granted a separate policy:
+CREATE ROW ACCESS POLICY data_governance_all_regions
+ON `YOUR_PROJECT_ID.customer_demo.customers`
+GRANT TO ("group:data-governance@example.com")
+FILTER USING (TRUE);
+
+-- Validate with test users in each group. Row access policies do not replace
+-- dataset/table IAM permissions: users also need permission to query the table.
